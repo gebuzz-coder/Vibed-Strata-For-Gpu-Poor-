@@ -78,12 +78,12 @@ You need git, Python 3.12 with a venv, Visual Studio 2022 Build Tools (C++), the
 
 **1. Get this repo and Strata 0.2.14, apply the patches**
 ```bat
-git clone https://github.com/gebuzz-coder/strata-qwen4-8gb
+git clone https://github.com/gebuzz-coder/Vibed-Strata-For-Gpu-Poor-
 git clone https://github.com/Niko1221/Strata Strata-0.2.14-qwen4
 cd Strata-0.2.14-qwen4
 git checkout v0.2.14
-git apply ..\strata-qwen4-8gb\patches\0001-qwen4-q4lite-on-strata-0.2.14.patch
-git apply ..\strata-qwen4-8gb\patches\0002-expert-downs-iq2-iq3-q4k.patch
+git apply ..\Vibed-Strata-For-Gpu-Poor-\patches\0001-qwen4-q4lite-on-strata-0.2.14.patch
+git apply ..\Vibed-Strata-For-Gpu-Poor-\patches\0002-expert-downs-iq2-iq3-q4k.patch
 python -m venv venv && venv\Scripts\pip install -r requirements.txt
 venv\Scripts\pip install gguf numpy
 ```

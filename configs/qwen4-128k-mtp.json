@@ -1,7 +1,7 @@
 {
  "exe": "C:\\path\\to\\Strata-0.2.14-qwen4\\build-q4lite\\strata.exe",
  "args": [
-  "--expert-profile", "C:\\path\\to\\strata-qwen4-8gb\\profile\\expert-profile-40x256-qwen4.bin",
+  "--expert-profile", "C:\\path\\to\\Vibed-Strata-For-Gpu-Poor-\\profile\\expert-profile-40x256-qwen4.bin",
   "--expert-cache", "auto",
   "--prefill", "7168",
   "--mmap-experts",
