@@ -1,0 +1,313 @@
+diff --git a/include/strata/artifact/gguf_reader.hpp b/include/strata/artifact/gguf_reader.hpp
+index 5800fe94c..18c4754af 100644
+--- a/include/strata/artifact/gguf_reader.hpp
++++ b/include/strata/artifact/gguf_reader.hpp
+@@ -728,6 +728,16 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
+     };
+     for (const Key& k : keys)
+         if (!read_int(k.key, g.*k.field, k.required)) return err;
++    // Local patch 12-03 (Qwen4-35B-A3B, Unsloth GGUF): llama.cpp's convention counts the MTP block(s) in block_count
++    // (41 = 40 layers + nextn_predict_layers 1). The main stack is block_count - nextn; per-layer arrays may carry
++    // the extra entries, which are ignored here (the MTP block is not part of the stack).
++    int64_t nextn = 0;
++    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
++        if (v->is_num() && v->type != MetaType::F32 && v->type != MetaType::F64 && (int64_t) v->u > 0 &&
++            (int64_t) v->u < g.n_layers)
++            nextn = (int64_t) v->u;
++    }
++    g.n_layers -= nextn;
+ 
+     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
+     if (!read_int("attention.value_length", value_length, false) ||
+@@ -766,7 +776,8 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
+     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
+     // block) exactly on the full-attention layers.
+     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
+-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
++        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != (uint64_t) (g.n_layers + nextn)) ||
++            v->items.size() != v->count)
+             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
+                    " layers";
+         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
+diff --git a/include/strata/core/family_layout.hpp b/include/strata/core/family_layout.hpp
+index 05d656b8b..375559a8c 100644
+--- a/include/strata/core/family_layout.hpp
++++ b/include/strata/core/family_layout.hpp
+@@ -71,6 +71,12 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
+         num("attention.indexer.key_length", g.idx_key_dim);
+     }
+     g.n_layers = block_count - g.n_mtp_layers;
++    if (family != strata::ModelFamily::Qwen35Moe) {
++        // Local patch 12-03 (Qwen4-35B-A3B, Unsloth GGUF): block_count includes the in-file MTP block(s), llama.cpp style.
++        int64_t nextn = 0;
++        num("nextn_predict_layers", nextn);
++        if (nextn > 0 && nextn < g.n_layers) g.n_layers -= nextn;
++    }
+     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
+     if (const strata::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
+         if (v->type == strata::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
+diff --git a/src/core/native_dense.cpp b/src/core/native_dense.cpp
+index af642a3d9..5b6dcc7f8 100644
+--- a/src/core/native_dense.cpp
++++ b/src/core/native_dense.cpp
+@@ -250,6 +250,11 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
+                 }
+                 if (!seen.insert(tensor.name).second) continue;
+                 auto found = table.table_.find(tensor.name);
++                // local patch 12-03 (Qwen4): a layer the pack does not hold at all (the in-file MTP block) is not loaded here
++                if (found == table.table_.end() && tensor.name.rfind("blk.", 0) == 0 &&
++                    table.table_.find("blk." + std::to_string(std::strtol(tensor.name.c_str() + 4, nullptr, 10)) + ".hc_attn_norm.weight") ==
++                        table.table_.end())
++                    continue;
+                 if (found == table.table_.end()) {
+                     err = "native dense: tensor absent from canonical table: " + tensor.name;
+                     return false;
+@@ -417,6 +422,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                     err = "native dense: duplicate tensor " + tensor.name; return false;
+                 }
+                 auto found = table.table_.find(tensor.name);
++                // local patch 12-03 (Qwen4): a layer the pack does not hold at all (the in-file MTP block) is not loaded here
++                if (found == table.table_.end() && tensor.name.rfind("blk.", 0) == 0 &&
++                    table.table_.find("blk." + std::to_string(std::strtol(tensor.name.c_str() + 4, nullptr, 10)) + ".hc_attn_norm.weight") ==
++                        table.table_.end())
++                    continue;
+                 if (found == table.table_.end()) {
+                     err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
+                 }
+diff --git a/tools/iq_pack.py b/tools/iq_pack.py
+index 7f2e87ed3..680516666 100644
+--- a/tools/iq_pack.py
++++ b/tools/iq_pack.py
+@@ -88,6 +88,24 @@ FORM = {
+ # UD-Q4_K_XL; IQ3_XXS and IQ4_XS, #381).  Other quantized keys take the BF16 path (--compat-bf16), as before.
+ NATIVE_PLE_KEY = {"Q2_0", "Q8_0", "IQ3_XXS", "IQ4_XS"}
+ KIND = {"BF16": "4", "F16": "5", "F32": "2"}
++# Local patch 12-03 (Qwen4-35B-A3B): set in main() from qwen4exp.block_count / nextn_predict_layers / ssm.inner_size
++MTP_LAYER = None
++# Local patch 12-04 (Qwen4 on 0.2.14): --down-q5k writes Q4_K expert downs into experts.bin as Q5_K, which this engine's
++# kernels read (it has no Q4_K down). Lossless: the two blocks share d, dmin and the 12 scale bytes and the low-nibble
++# layout; Q5_K adds qh[32] (the 5th bit), all zero here. Q4_K = d,dmin(4) scales(12) qs(128) = 144 B;
++# Q5_K = d,dmin(4) scales(12) qh(32) qs(128) = 176 B per 256 values.
++DOWN_Q5K = False
++
++
++def q4k_rows_to_q5k(raw: np.ndarray) -> np.ndarray:
++    """uint8 [..., k*144] Q4_K blocks -> uint8 [..., k*176] Q5_K blocks with the same values."""
++    lead = raw.shape[:-1]
++    b = raw.reshape(-1, 144)
++    out = np.zeros((b.shape[0], 176), dtype=np.uint8)
++    out[:, :16] = b[:, :16]          # d, dmin, scales[12]
++    out[:, 48:] = b[:, 16:]          # qs[128]; out[:, 16:48] = qh = 0
++    return out.reshape(*lead, -1)
++QWEN4_VALUE_DIM = 4096
+ 
+ 
+ def form_of(name: str):
+@@ -283,6 +301,26 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
+             return 1
+         # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
+         # --compat-bf16 to dequantize - except the native PLE key encodings
++        if MTP_LAYER is not None and name.startswith("blk.%d." % MTP_LAYER):
++            continue                     # Local patch 12-03 (Qwen4): the in-file MTP block is not part of the stack
++        if name.endswith(".attn_qkv_gate.weight"):
++            # Local patch 12-03 (Qwen4): merged [n_embd, conv_channels + value_dim]; the side GGUF made by
++            # qwen4_side_gguf.py holds the two row slices as attn_qkv / attn_gate, served natively from there.
++            todo.append((name, g, t, mm, p, "qkv_gate"))
++            continue
++        if name.endswith(".ssm_beta_alpha.weight"):
++            if t.type_name not in FLOAT and not compat_bf16:
++                problems.append(f"{name} is {t.type_name}, but the engine requires BF16; use --compat-bf16")
++            todo.append((name, g, t, mm, p, "split"))
++            continue
++        if name.endswith((".hc_attn_down_inject.weight", ".hc_ffn_down_inject.weight")):
++            # Local patch 12-03 (Qwen4-35B-A3B, Unsloth/llama.cpp GGUF): the converter merges hc_down [H, lr] and
++            # hc_inject [H, hc] into one [H, lr + hc] weight (rows: the hc_down rows, then the hc_inject rows;
++            # llama.cpp src/models/qwen4exp.cpp). The engine reads them separately as BF16: split them here.
++            if t.type_name not in FLOAT and not compat_bf16:
++                problems.append(f"{name} is {t.type_name}, but the engine requires BF16; use --compat-bf16")
++            todo.append((name, g, t, mm, p, "split"))
++            continue
+         form = form_of(name)
+         native = t.type_name not in FLOAT and (form is None or (
+             name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+@@ -303,6 +341,45 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
+         for name, g, t, mm, p, native in todo:
+             ne0 = int(t.shape[0])
+             ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
++            if native == "qkv_gate":
++                value_dim = QWEN4_VALUE_DIM
++                for pname, rows_n in ((name.replace(".attn_qkv_gate.", ".attn_qkv."), ne1 - value_dim),
++                                      (name.replace(".attn_qkv_gate.", ".attn_gate."), value_dim)):
++                    served += 1
++                    rows.append([pname, "0", "0", "0", "0", "0", "0", str(ne0), str(rows_n), "8", "0", "32"] + ["0"] * 7)
++                continue
++            if native == "split":
++                raw = tensor_bytes(mm, g, t)
++                vals = dequantize(raw, t.type_name).reshape(ne1, ne0)
++                if name.endswith(".ssm_beta_alpha.weight"):
++                    half = ne1 // 2          # llama.cpp qwen4exp.cpp: the beta rows, then the alpha rows
++                    parts = ((name.replace(".ssm_beta_alpha.", ".ssm_beta."), vals[:half]),
++                             (name.replace(".ssm_beta_alpha.", ".ssm_alpha."), vals[half:]))
++                else:
++                    hc_n = 4
++                    parts = ((name.replace("_down_inject.", "_down."), vals[:ne1 - hc_n]),
++                             (name.replace("_down_inject.", "_inject."), vals[ne1 - hc_n:]))
++                from _paths import gguf_lib
++                gq = gguf_lib()
++                for pname, pv in parts:
++                    pv = np.ascontiguousarray(pv, dtype=np.float32)
++                    if not np.isfinite(pv).all():
++                        print(f"{pname}: non-finite values"); return 1
++                    data = gq.quants.quantize(pv, gq.GGMLQuantizationType.BF16).tobytes()
++                    got = (np.frombuffer(data, dtype="<u2").astype(np.uint32) << 16).view(np.float32)
++                    records.append({"name": pname, "shard": p.name, "src_type": t.type_name, "dst_type": "BF16",
++                                    "method": "split from %s, dequantize->bf16 round-to-nearest-even (--compat-bf16)" % name,
++                                    "exact": bool(np.array_equal(got, pv.reshape(-1))),
++                                    "max_abs_err": float(np.max(np.abs(got.astype(np.float64) - pv.reshape(-1)))),
++                                    "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()})
++                    converted.append({"name": pname, "source_type": t.type_name, "bytes": len(data)})
++                    rows.append([pname, "0", "4", str(at), str(len(data)), "0", str(len(data)), str(ne0), str(pv.shape[0]),
++                                 "0", "0", "1"] + ["0"] * 7)
++                    fo.write(data)
++                    pad = (-len(data)) % ALIGN
++                    fo.write(b"\0" * pad)
++                    at += len(data) + pad
++                continue
+             if native:
+                 served += 1
+                 rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+@@ -450,6 +527,9 @@ def expert_layout(model: Model, src: pathlib.Path):
+         per = [t.expected_bytes() // n_expert for t in ts]
+         if per[0] != per[1] or ts[0].type_name != ts[1].type_name:
+             return "layer %d: gate and up differ in type" % l
++        q5k = DOWN_Q5K and ts[2].type_name == "Q4_K"
++        if q5k:
++            per[2] = per[2] // 144 * 176
+         blob = per[0] + per[1] + per[2]
+         nvfp4 = ts[0].type_name == "NVFP4" or ts[2].type_name == "NVFP4"
+         if nvfp4:
+@@ -461,13 +541,13 @@ def expert_layout(model: Model, src: pathlib.Path):
+             if any(t.type_name == "NVFP4" and "blk.%d.ffn_%s_exps.scale" % (l, r) not in T for t, r in zip(ts, ROLES)):
+                 return "layer %d: NVFP4 experts without their .scale tensors" % l
+             blob += NVFP4_TAIL
+-        layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, ts))
++        layout.append((l, ts[0].type_id, 13 if q5k else ts[2].type_id, offset, blob, ts))
+         ws = [model.where[n] for n in names]
+         files = ["" if w[3] == src else w[3].name for w in ws]
+         column = files[0] if len(set(files)) == 1 else ",".join(files)
+         n_split += len(set(files)) != 1
+-        if nvfp4:   # no GGUF offsets: experts.bin is the only source that carries the scale tails
+-            lines.append("%d %d %d %d %d" % (l, ts[0].type_id, ts[2].type_id, offset, blob))
++        if nvfp4 or q5k:   # no GGUF offsets: experts.bin is the only source (the NVFP4 scale tails / the Q5_K downs)
++            lines.append("%d %d %d %d %d" % (l, ts[0].type_id, 13 if q5k else ts[2].type_id, offset, blob))
+             offset += blob * n_expert
+             continue
+         line = "%d %d %d %d %d %d %d %d" % (l, ts[0].type_id, ts[2].type_id, offset, blob,
+@@ -599,9 +679,15 @@ def main() -> int:
+     ap.add_argument("--compat-bf16", action="store_true",
+                     help="dequantize small non-native projections to BF16 for ordinary Qwen4Exp GGUFs "
+                          "(rounds weights; leaves experts and the PLE table unchanged)")
++    ap.add_argument("--down-q5k", action="store_true",
++                    help="local patch: write Q4_K expert downs into experts.bin as Q5_K (lossless; implies --experts-bin)")
+     ap.add_argument("--experts-bin", action="store_true",
+                     help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
+     a = ap.parse_args()
++    global DOWN_Q5K
++    DOWN_Q5K = bool(a.down_q5k)
++    if DOWN_Q5K:
++        a.experts_bin = True
+     if a.compat_bf16 and a.base:
+         ap.error("--compat-bf16 cannot reuse --base dense weights")
+     # HF snapshot files are symlinks to hash-named blobs. Keep the shard filename for discovery: .absolute(), not
+@@ -614,6 +700,14 @@ def main() -> int:
+     g = G.GGUFFile(src)
+     mm = np.memmap(src, dtype=np.uint8, mode="r")
+     model = Model(src)
++    global MTP_LAYER, QWEN4_VALUE_DIM      # Local patch 12-03 (Qwen4): the in-file MTP block and the GDN value width
++    _md = g.metadata
++    _bc, _nx = _md.get("qwen4exp.block_count"), _md.get("qwen4exp.nextn_predict_layers")
++    if isinstance(_bc, int) and isinstance(_nx, int) and 0 < _nx < _bc:
++        MTP_LAYER = _bc - _nx
++        print("qwen4exp: block %d is the in-file MTP block; left out of the pack" % MTP_LAYER)
++    if isinstance(_md.get("qwen4exp.ssm.inner_size"), int):
++        QWEN4_VALUE_DIM = _md["qwen4exp.ssm.inner_size"]
+     if len(model.paths) > 1:
+         print("model shards: " + ", ".join(p.name for p in model.paths))
+     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
+@@ -660,6 +754,8 @@ def main() -> int:
+     def layer_blobs(l, blob, ts):
+         """(n_expert, blob): gate | up | down [| the NVFP4 scale tail] per expert; None for a bad NVFP4 scale."""
+         parts = [model.bytes(t.name).reshape(n_expert, -1) for t in ts]
++        if DOWN_Q5K and ts[2].type_name == "Q4_K":
++            parts[2] = q4k_rows_to_q5k(parts[2])
+         if any(t.type_name == "NVFP4" for t in ts):
+             tail = nvfp4_tails(l, ts)
+             if tail is None:
+@@ -715,6 +811,8 @@ def main() -> int:
+         htmp.replace(out / "hadamard.txt")
+     else:
+         (out / "hadamard.txt").unlink(missing_ok=True)      # a previous Hadamard model's, packed into this folder
++    if MTP_LAYER is not None:        # Local patch 12-03 (Qwen4): no expert line for the in-file MTP block
++        text = "".join(ln for ln in text.splitlines(True) if not ln.startswith("%d " % MTP_LAYER))
+     tmp = out / "native_experts.txt.tmp"
+     with open(tmp, "w", encoding="utf-8", newline="\n") as fo:
+         fo.write(text)
+diff --git a/tools/mtp_rt.py b/tools/mtp_rt.py
+index 8e7feed4e..7c7806f38 100644
+--- a/tools/mtp_rt.py
++++ b/tools/mtp_rt.py
+@@ -68,7 +68,12 @@ def main() -> int:
+     tens = {t.name: t for t in r.tensors}
+     gu = np.asarray(tens["mtp.layers.0.mlp.experts.gate_up_proj"].data)
+     dn = np.asarray(tens["mtp.layers.0.mlp.experts.down_proj"].data)
+-    assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
++    # Local patch 12-04 (Qwen4 on 0.2.14): the sizes come from the tensors (Flash-Next: 512 x 1280 x 720 Q2_0 bytes /
++    # 512 x 2560 x 180; Qwen4-35B-A3B: 256 x 1024 x 576 / 256 x 2048 x 144), not from the constants above.
++    global H, FF, NE, BLOB
++    NE, FF, H = gu.shape[0], gu.shape[1] // 2, dn.shape[1]
++    BLOB = 3 * (H * FF * 18 // 64)
++    assert gu.shape == (NE, 2 * FF, H // 64 * 18) and dn.shape == (NE, H, FF // 64 * 18), (gu.shape, dn.shape)
+     with open(out / "experts.bin", "wb") as f:
+         for e in range(NE):
+             f.write(blob_of(gu[e], dn[e]))
+diff --git a/tools/strata_tokenizer.py b/tools/strata_tokenizer.py
+index 515556f19..263840b07 100644
+--- a/tools/strata_tokenizer.py
++++ b/tools/strata_tokenizer.py
+@@ -107,6 +107,8 @@ def pre_tokenizer_kind(pre) -> str | None:
+     p = "qwen35" if pre is None or pre == "" else str(pre)
+     if p == "qwen35":
+         return "qwen35"
++    if p == "qwen4":                 # local patch 12-04 (Qwen4): llama.cpp maps it to QWEN35's split + ignore_merges
++        return "qwen35"
+     if p.startswith("deepseek"):
+         return "deepseek3"
+     return None
+@@ -123,6 +125,7 @@ class Tokenizer:
+             raise UnknownPreTokenizer("This model splits text with a rule Strata doesn't have yet (%r), so it isn't loaded: "
+                                       "running it with the wrong rule would change what it reads." % (pre,))
+         self.token_types = token_types
++        self.ignore_merges = pre == "qwen4"   # local patch 12-04: a piece that is a token is that token (llama.cpp ignore_merges)
+         self.special_ids = special_ids or {}
+         self.ids = {t: i for i, t in enumerate(tokens)}
+         if len(self.ids) != len(tokens):
+@@ -284,11 +287,14 @@ class Tokenizer:
+             if got is None:
+                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
+                 got = []
+-                for tok in self._bpe(mapped):
+-                    i = self.ids.get(tok)
+-                    if i is None:
+-                        raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+-                    got.append(i)
++                if self.ignore_merges and mapped in self.ids:
++                    got = [self.ids[mapped]]
++                else:
++                    for tok in self._bpe(mapped):
++                        i = self.ids.get(tok)
++                        if i is None:
++                            raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
++                        got.append(i)
+                 if len(cache) < self.PIECE_CACHE_MAX:
+                     cache[piece] = got
+             out.extend(got)

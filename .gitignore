@@ -1,0 +1,8 @@
+# benchmark output from bench/qwen4_bench.py
+bench/results.jsonl
+# Python
+__pycache__/
+*.pyc
+# local copies of configs with real paths
+configs/*.local.json
+configs/*.local.bat
