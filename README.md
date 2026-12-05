@@ -118,7 +118,24 @@ copy data\draft_vocab.bin <mtp>\rt\
 ```
 
 **6. Run:** fill in the paths in `configs\qwen4-128k-mtp.json` and `configs\start-qwen4-128k.bat`, start the .bat.
-It serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (model `qwen4-35b-a3b-ud-q3_k_xl`, text only).
+It serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1` (model `qwen4-35b-a3b-ud-q3_k_xl`).
+
+**7. Pictures** (optional): the server runs the image encoder as a separate program, so a newer one works with this
+engine. 0.2.14's own encoder doesn't know Qwen4's projector, but `strata-vision.exe` from a recent PolyStrata release
+does (tested with [v0.2.20-poly.10](https://github.com/simplexai-labs/PolyStrata/releases/tag/v0.2.20-poly.10)'s Windows
+zip; thanks to the Reddit user who found this). Put it in `build-vision\bin\` of the fork's tree, then add `"--vision"`
+to the config's `args` and this section to the config:
+```json
+"vision": {
+  "exe": "C:\\path\\to\\Strata-0.2.14-qwen4\\build-vision\\bin\\strata-vision.exe",
+  "mmproj": "C:\\path\\to\\models\\mmproj-F16.gguf",
+  "model": "C:\\path\\to\\models\\Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+  "gpu": false,
+  "threads": 8
+}
+```
+`mmproj-F16.gguf` is in Unsloth's Qwen4-35B-A3B GGUF repo. `"gpu": false` runs the encoder on the CPU, so it takes no
+VRAM; one test image (text plus shapes) was read correctly in 12 s.
 
 ## Reproducing the benchmarks
 
@@ -157,7 +174,7 @@ the Strata engines and alternate them in one session with `--warm` (see BENCHMAR
 ## Limits
 
 - Tested on one Windows laptop with an RTX 4070 (sm_89). Linux, AMD and other cards: untested.
-- No pictures (the 0.2.14 vision reader doesn't know Qwen4's projector).
+- Pictures need PolyStrata's newer image encoder (setup step 7); 0.2.14's own doesn't know Qwen4's projector.
 - Quants: with patch 0002 every Unsloth quant except UD-IQ1_S should load (its IQ1_S gate/up has no 0.2.14 kernel);
   UD-Q3_K_XL, UD-IQ2_XS and UD-IQ1_M are tested. Without patch 0002, UD-Q3_K_XL is the smallest that loads. See
   [BENCHMARKS.md](BENCHMARKS.md#which-unsloth-quants-load).
